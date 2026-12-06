@@ -3,6 +3,7 @@ import bisect
 import dataclasses
 import operator
 import typing
+from collections.abc import Callable
 
 from aiokafka.structs import TopicPartition
 
@@ -12,12 +13,29 @@ _OFFSET_KEY: typing.Final = operator.attrgetter("offset")
 OwnerKey: typing.TypeAlias = tuple[int, TopicPartition]
 
 
+@dataclasses.dataclass(slots=True)
+class RedeliveryBoundary:
+    offset: int | None = None
+    is_current: Callable[[], bool] | None = None
+    retired: bool = False
+
+    def owned(self) -> bool:
+        return self.is_current is None or self.is_current()
+
+    def valid(self) -> bool:
+        return not self.retired and self.owned()
+
+    def request(self, offset: int) -> None:
+        self.offset = offset if self.offset is None else min(self.offset, offset)
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
 class KafkaCommitTask:
     asyncio_task: asyncio.Task[typing.Any]
     topic_partition: TopicPartition
     offset: int
     consumer: typing.Any
+    redelivery: RedeliveryBoundary | None = None
 
 
 def insert_sorted(partition_pending: list[KafkaCommitTask], new_ct: KafkaCommitTask) -> None:
@@ -44,6 +62,13 @@ def extract_ready_prefixes(
     ready_count = 0
     empty_owners: list[OwnerKey] = []
     for owner, partition_pending in pending.items():
+        invalid = [task for task in partition_pending if task.redelivery is not None and not task.redelivery.valid()]
+        if invalid:
+            ready[owner] = invalid
+            ready_count += len(invalid)
+            partition_pending[:] = [
+                task for task in partition_pending if task.redelivery is None or task.redelivery.valid()
+            ]
         prefix_end = 0
         for index, task in enumerate(partition_pending):
             if task.asyncio_task.cancelled():
@@ -55,7 +80,7 @@ def extract_ready_prefixes(
             prefix_end = index + 1
 
         if prefix_end > 0:
-            ready[owner] = partition_pending[:prefix_end]
+            ready.setdefault(owner, []).extend(partition_pending[:prefix_end])
             ready_count += prefix_end
             del partition_pending[:prefix_end]
         if not partition_pending:
@@ -84,6 +109,11 @@ def map_offsets_per_partition(
         wm_key: OwnerKey = (consumer_id, partition)
         max_offset: int | None = None
         for task in sorted(tasks, key=_OFFSET_KEY):
+            if task.redelivery is not None and not task.redelivery.valid():
+                continue
+            boundary = task.redelivery.offset if task.redelivery is not None else None
+            if boundary is not None and task.offset >= boundary:
+                break
             if task.asyncio_task.cancelled():
                 # Earliest cancelled wins: a later batch may not see the earlier
                 # cancellation, so without min() we could forget it and accidentally
@@ -111,6 +141,15 @@ class ReadyCommit:
     consumer: typing.Any
     offsets: dict[TopicPartition, int]
     tasks: list[KafkaCommitTask]
+    boundaries: dict[TopicPartition, RedeliveryBoundary] = dataclasses.field(default_factory=dict)
+
+    def valid_offsets(self) -> dict[TopicPartition, int]:
+        return {
+            partition: offset
+            for partition, offset in self.offsets.items()
+            if (boundary := self.boundaries.get(partition)) is None
+            or (boundary.valid() and (boundary.offset is None or offset <= boundary.offset))
+        }
 
 
 class PendingCommits:
@@ -153,20 +192,34 @@ class PendingCommits:
         fresh: list[ReadyCommit] = []
         for consumer_id, tasks in by_consumer.items():
             offsets = map_offsets_per_partition(consumer_id, tasks, self._watermarks)
-            fresh.append(ReadyCommit(consumer=tasks[0].consumer, offsets=offsets, tasks=tasks))
+            boundaries = {
+                task.topic_partition: task.redelivery
+                for task in tasks
+                if task.redelivery is not None
+                and task.redelivery.valid()
+                and offsets.get(task.topic_partition) == task.offset + 1
+            }
+            fresh.append(ReadyCommit(consumer=tasks[0].consumer, offsets=offsets, tasks=tasks, boundaries=boundaries))
         held, self._held = self._held, []
         self._count -= sum(len(rc.tasks) for rc in held)
         merged: dict[int, ReadyCommit] = {}
-        for rc in (*held, *fresh):
+        for batch in (*held, *fresh):
+            rc = dataclasses.replace(batch, offsets=batch.valid_offsets())
             prior = merged.get(id(rc.consumer))
             if prior is None:
                 merged[id(rc.consumer)] = rc
                 continue
             offsets = dict(prior.offsets)
+            boundaries = dict(prior.boundaries)
             for partition, offset in rc.offsets.items():
-                offsets[partition] = max(offset, offsets.get(partition, offset))
+                if partition not in offsets or offset >= offsets[partition]:
+                    offsets[partition] = offset
+                    if partition in rc.boundaries:
+                        boundaries[partition] = rc.boundaries[partition]
+                    else:
+                        boundaries.pop(partition, None)
             merged[id(rc.consumer)] = ReadyCommit(
-                consumer=rc.consumer, offsets=offsets, tasks=[*prior.tasks, *rc.tasks]
+                consumer=rc.consumer, offsets=offsets, tasks=[*prior.tasks, *rc.tasks], boundaries=boundaries
             )
         return list(merged.values())
 

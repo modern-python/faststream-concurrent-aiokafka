@@ -9,6 +9,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
+from aiokafka.errors import KafkaTimeoutError
+from aiokafka.structs import TopicPartition
 from aiokafka.util import commit_structure_validate
 from faststream.exceptions import (
     AckMessage,
@@ -20,7 +22,7 @@ from faststream.exceptions import (
     StopConsume,
 )
 
-from faststream_concurrent_aiokafka.batch_committer import CommitterIsDeadError
+from faststream_concurrent_aiokafka.batch_committer import CommitterIsDeadError, KafkaBatchCommitter
 from faststream_concurrent_aiokafka.processing import KafkaConcurrentHandler
 from faststream_concurrent_aiokafka.rebalance import ConsumerRebalanceListener
 from tests.mocks import MockConsumerRecord, MockKafkaBatchCommitter, MockKafkaMessage
@@ -455,3 +457,49 @@ def test_concurrent_create_rebalance_listener(handler: KafkaConcurrentHandler) -
 def test_concurrent_reports_the_committer_stall(handler: KafkaConcurrentHandler) -> None:
     handler._committer.commit_stall_sec = 42.0  # ty: ignore[invalid-assignment]
     assert handler.commit_stall_sec == 42.0
+
+
+@pytest.mark.parametrize("retry_commit", [False, True])
+async def test_nack_keeps_later_offsets_uncommitted(retry_commit: bool) -> None:
+    committer = KafkaBatchCommitter(commit_batch_size=1)
+    handler = KafkaConcurrentHandler(committer)
+    message = MockKafkaMessage()
+    partition = TopicPartition(message.topic, message.partition)
+    other_group = MockKafkaMessage(group_id="independent-group")
+    later_finished = asyncio.Event()
+    commit_attempted = asyncio.Event()
+    if retry_commit:
+
+        def fail_first_commit(_offsets: dict[TopicPartition, int]) -> None:
+            if not commit_attempted.is_set():
+                commit_attempted.set()
+                raise KafkaTimeoutError
+
+        message.consumer.commit.side_effect = fail_first_commit
+
+    async def nack() -> None:
+        await later_finished.wait()
+        raise NackMessage
+
+    async def succeed() -> None:
+        later_finished.set()
+
+    await handler.start()
+    try:
+        for offset, work in [(99, asyncio.sleep(0)), (100, nack()), (101, succeed())]:
+            record = MockConsumerRecord(topic=partition.topic, partition=partition.partition, offset=offset)
+            await handler.handle_task(work, record, message)  # ty: ignore[invalid-argument-type]
+            if retry_commit and offset == 99:
+                async with asyncio.timeout(2):
+                    await commit_attempted.wait()
+        await committer.commit_all()
+        record = MockConsumerRecord(topic=partition.topic, partition=partition.partition, offset=102)
+        await handler.handle_task(succeed(), record, message)  # ty: ignore[invalid-argument-type]
+        await handler.handle_task(succeed(), record, other_group)  # ty: ignore[invalid-argument-type]
+        await committer.commit_all()
+    finally:
+        await handler.stop()
+
+    commits = [call.args[0][partition] for call in message.consumer.commit.await_args_list]
+    assert max(commits) == 100
+    other_group.consumer.commit.assert_awaited_once_with({partition: 103})

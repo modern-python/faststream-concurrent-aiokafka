@@ -4,10 +4,16 @@ import contextlib
 import typing
 import uuid
 
+import pytest
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRebalanceListener
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
+from aiokafka.consumer.group_coordinator import GroupCoordinator
+from aiokafka.errors import GroupLoadInProgressError, MessageSizeTooLargeError
+from aiokafka.protocol.commit import OffsetCommitRequest, OffsetCommitResponse_v2
+from aiokafka.structs import TopicPartition
 from faststream import BaseMiddleware, ContextRepo, FastStream
 from faststream.asgi import AsgiFastStream
-from faststream.exceptions import StopApplication
+from faststream.exceptions import AckMessage, NackMessage, StopApplication
 from faststream.kafka import KafkaBroker, KafkaMessage, KafkaRouter
 from faststream.middlewares import AckPolicy
 
@@ -16,6 +22,8 @@ from faststream_concurrent_aiokafka import (
     initialize_concurrent_processing,
     stop_concurrent_processing,
 )
+from faststream_concurrent_aiokafka._pending_state import RedeliveryBoundary
+from faststream_concurrent_aiokafka.batch_committer import KafkaBatchCommitter, KafkaCommitTask
 
 
 CONSUMER_READY_SLEEP = 1.5  # let consumer join the group and get partition assignment
@@ -32,12 +40,16 @@ def _broker(bootstrap_servers: str) -> KafkaBroker:
     return broker
 
 
-async def _create_topic(bootstrap_servers: str, topic: str) -> None:
+async def _create_topic(
+    bootstrap_servers: str, topic: str, config: dict[str, str] | None = None, *, partitions: int = 1
+) -> None:
     """Pre-create a topic so leader election completes before we publish."""
     admin: typing.Final = AIOKafkaAdminClient(bootstrap_servers=bootstrap_servers)
     await admin.start()
     try:
-        await admin.create_topics([NewTopic(name=topic, num_partitions=1, replication_factor=1)])
+        await admin.create_topics(
+            [NewTopic(name=topic, num_partitions=partitions, replication_factor=1, topic_configs=config)]
+        )
     finally:
         await admin.close()
 
@@ -631,3 +643,194 @@ async def test_real_kafka_attached_listener_commits_on_rebalance(kafka_bootstrap
             assert await joined == {0: 1}
         finally:
             await stop_concurrent_processing(broker.context)
+
+
+@pytest.mark.parametrize("rebalance", [False, True])
+async def test_real_kafka_nack_replays_fenced_record(  # noqa: C901, PLR0915
+    kafka_bootstrap_servers: str, monkeypatch: pytest.MonkeyPatch, rebalance: bool
+) -> None:
+    topic = _topic("nack-replay")
+    group = topic
+    dlq = _topic("nack-replay-dlq")
+    release_failure = asyncio.Event()
+    fetched = asyncio.Event()
+    recovery_started = asyncio.Event()
+    release_recovery = asyncio.Event()
+    other_partition_processed = asyncio.Event()
+    attempts: list[int] = []
+    source_revoked = asyncio.Event()
+    source_assigned = asyncio.Event()
+    source_partition = TopicPartition(topic, 0)
+
+    class ObserveRebalance(ConsumerRebalanceListener):
+        async def on_partitions_revoked(self, revoked: set[TopicPartition]) -> None:
+            if source_partition in revoked:
+                source_revoked.set()
+                source_assigned.clear()
+
+        async def on_partitions_assigned(self, assigned: set[TopicPartition]) -> None:
+            if source_partition in assigned:
+                source_assigned.set()
+
+    class ObserveFetch(BaseMiddleware):
+        async def on_receive(self) -> None:
+            if getattr(self.msg, "offset", None) == 1:
+                fetched.set()
+
+    broker = KafkaBroker(kafka_bootstrap_servers, middlewares=[ObserveFetch, KafkaConcurrentProcessingMiddleware])
+    subscriber = broker.subscriber(
+        topic, group_id=group, auto_offset_reset="earliest", ack_policy=AckPolicy.MANUAL, listener=ObserveRebalance()
+    )
+
+    @subscriber
+    async def handler(offset: int) -> None:
+        if offset == -1:
+            other_partition_processed.set()
+            return
+        attempts.append(offset)
+        if offset == 0:
+            try:
+                payload = b"retry"
+                if attempts == [0]:
+                    await release_failure.wait()
+                    payload *= 4096
+                await broker.publish(payload, topic=dlq, no_confirm=False)
+            except MessageSizeTooLargeError as exc:
+                raise NackMessage from exc
+            raise AckMessage
+
+    await _create_topic(kafka_bootstrap_servers, topic, partitions=2)
+    await _create_topic(kafka_bootstrap_servers, dlq, {"max.message.bytes": "1024"})
+    async with broker, asyncio.timeout(35):
+        await initialize_concurrent_processing(broker.context, concurrency_limit=1, commit_batch_size=1)
+        try:
+            await broker.start()
+            consumer = subscriber.consumer
+            assert isinstance(consumer, AIOKafkaConsumer)
+            original_committed = consumer.committed
+
+            async def hold_recovery(partition: TopicPartition) -> int | None:
+                recovery_started.set()
+                await release_recovery.wait()
+                return await original_committed(partition)
+
+            monkeypatch.setattr(consumer, "committed", hold_recovery)
+            for offset in range(2):
+                await broker.publish(offset, topic=topic, partition=0)
+            await fetched.wait()
+            assert attempts == [0]
+            release_failure.set()
+            await recovery_started.wait()
+            assert attempts == [0]
+            await broker.publish(-1, topic=topic, partition=1)
+            await other_partition_processed.wait()
+            while await _committed_offsets(kafka_bootstrap_servers, group) != {1: 1}:  # noqa: ASYNC110
+                await asyncio.sleep(0.05)
+
+            if rebalance:
+                async with AIOKafkaConsumer(
+                    topic,
+                    bootstrap_servers=kafka_bootstrap_servers,
+                    group_id=group,
+                    enable_auto_commit=False,
+                    auto_offset_reset="earliest",
+                ):
+                    await source_revoked.wait()
+                await source_assigned.wait()
+            release_recovery.set()
+            while await _committed_offsets(kafka_bootstrap_servers, group) != {0: 2, 1: 1}:  # noqa: ASYNC110
+                await asyncio.sleep(0.05)
+            assert attempts == [0, 0, 1]
+            async with AIOKafkaConsumer(bootstrap_servers=kafka_bootstrap_servers) as observer:
+                assert await observer.end_offsets([TopicPartition(dlq, 0)]) == {TopicPartition(dlq, 0): 1}
+        finally:
+            await stop_concurrent_processing(broker.context)
+
+
+async def test_real_kafka_commit_retry_cannot_skip_replay(  # noqa: PLR0915
+    kafka_bootstrap_servers: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    topic = _topic("commit-retry")
+    partition = TopicPartition(topic, 0)
+    await _create_topic(kafka_bootstrap_servers, topic)
+    async with AIOKafkaProducer(bootstrap_servers=kafka_bootstrap_servers) as producer:
+        await producer.send_and_wait(topic, b"replay", partition=0)
+
+    options = {
+        "bootstrap_servers": kafka_bootstrap_servers,
+        "group_id": topic,
+        "enable_auto_commit": False,
+        "auto_offset_reset": "earliest",
+    }
+    consumer = AIOKafkaConsumer(topic, **options)
+    commit_started = asyncio.Event()
+    commit_requests = 0
+    release_commit = asyncio.Event()
+    committer = KafkaBatchCommitter(commit_batch_size=1, commit_timeout_sec=25)
+
+    async def finish_record(offset: int) -> None:
+        subscription = consumer._subscription.subscription  # noqa: SLF001
+        assert subscription is not None
+        assignment = subscription.assignment
+        assert assignment is not None
+        task = asyncio.create_task(asyncio.sleep(0))
+        await task
+        await committer.send_task(
+            KafkaCommitTask(
+                asyncio_task=task,
+                topic_partition=partition,
+                offset=offset,
+                consumer=consumer,
+                redelivery=RedeliveryBoundary(is_current=lambda: assignment.active),
+            )
+        )
+
+    async with consumer, asyncio.timeout(35):
+        coordinator = consumer._coordinator  # noqa: SLF001
+        assert isinstance(coordinator, GroupCoordinator)
+        send_request = coordinator._send_req  # noqa: SLF001
+
+        async def hold_first_commit(request: typing.Any) -> typing.Any:  # noqa: ANN401
+            nonlocal commit_requests
+            if isinstance(request, OffsetCommitRequest):
+                commit_requests += 1
+                if commit_requests == 1:
+                    commit_started.set()
+                    await release_commit.wait()
+                    return OffsetCommitResponse_v2([(topic, [(partition.partition, GroupLoadInProgressError.errno)])])
+            return await send_request(request)
+
+        monkeypatch.setattr(coordinator, "_send_req", hold_first_commit)
+        committer.spawn()
+        try:
+            original = await consumer.getone(partition)
+            generation = coordinator.generation
+            await finish_record(original.offset)
+            await commit_started.wait()
+
+            async with AIOKafkaConsumer(topic, **options):
+                assert coordinator.generation > generation
+                peer_generation = coordinator.generation
+            while coordinator.generation <= peer_generation or partition not in consumer.assignment():  # noqa: ASYNC110
+                await asyncio.sleep(0.05)
+
+            subscription = consumer._subscription.subscription  # noqa: SLF001
+            assert subscription is not None
+            reassignment = subscription.assignment
+            assert reassignment is not None
+
+            release_commit.set()
+            await committer.wait_for_inflight_commit(consumer, reassignment.unassign_future)
+            await committer.commit_all()
+            assert commit_requests == 1
+            assert await consumer.committed(partition) is None
+            replay = await consumer.getone(partition)
+            assert replay.offset == original.offset == 0
+            assert replay.value == original.value
+            await finish_record(replay.offset)
+            await committer.commit_all()
+            assert commit_requests == 2
+            assert await consumer.committed(partition) == 1
+        finally:
+            release_commit.set()
+            await committer.close()
