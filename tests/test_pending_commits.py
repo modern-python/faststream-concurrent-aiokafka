@@ -1,7 +1,9 @@
+import dataclasses
+
 import pytest
 from aiokafka.structs import TopicPartition
 
-from faststream_concurrent_aiokafka._pending_state import PendingCommits
+from faststream_concurrent_aiokafka._pending_state import PendingCommits, RedeliveryBoundary
 from tests.mocks import MockAIOKafkaConsumer, make_commit_task  # reuse existing helpers
 
 
@@ -213,3 +215,19 @@ def test_cancelled_task_sets_a_watermark_only_for_its_own_consumer() -> None:
     assert first[id(b)].offsets == {_tp(): 7}
     assert second[id(a)].offsets == {}
     assert second[id(b)].offsets == {_tp(): 10}
+
+
+def test_retried_commit_uses_boundary_for_the_newer_offset(mock_consumer: MockAIOKafkaConsumer) -> None:
+    pending = PendingCommits()
+    partition = _tp()
+    pending.absorb(make_commit_task(mock_consumer, partition, offset=0, done=True))
+    pending.hold(pending.take_ready()[0])
+    boundary = RedeliveryBoundary()
+    pending.absorb(
+        dataclasses.replace(make_commit_task(mock_consumer, partition, offset=1, done=True), redelivery=boundary)
+    )
+
+    (ready,) = pending.take_ready()
+    assert ready.valid_offsets() == {partition: 2}
+    boundary.request(1)
+    assert ready.valid_offsets() == {}

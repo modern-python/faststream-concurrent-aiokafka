@@ -18,7 +18,7 @@ from aiokafka.errors import GroupLoadInProgressError
 from aiokafka.protocol.commit import OffsetCommitRequest, OffsetCommitRequest_v2, OffsetCommitResponse_v2
 from aiokafka.structs import TopicPartition
 
-from faststream_concurrent_aiokafka._pending_state import RedeliveryBoundary
+from faststream_concurrent_aiokafka._pending_state import ReadyCommit, RedeliveryBoundary
 from faststream_concurrent_aiokafka.batch_committer import KafkaBatchCommitter, KafkaCommitTask
 
 
@@ -127,4 +127,28 @@ async def test_commit_retry_after_reassignment_cannot_skip_replay(monkeypatch: p
         assert committed == 102
     finally:
         await committer.close()
+        await consumer.stop()
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_commit_drops_assignment_lost_before_sending(monkeypatch: pytest.MonkeyPatch, assigned: bool) -> None:
+    partition = TopicPartition("source", 0)
+    consumer = AIOKafkaConsumer(group_id="replay", enable_auto_commit=False)
+    if assigned:
+        consumer.assign([partition])
+    coordinator = MagicMock(
+        spec=GroupCoordinator,
+        generation=1,
+        member_id="member",
+        _commit_lock=asyncio.Lock(),
+        _do_commit_offsets=AsyncMock(),
+        ensure_coordinator_known=AsyncMock(side_effect=consumer.unsubscribe),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(consumer, "_coordinator", coordinator)
+    ready = ReadyCommit(consumer=consumer, offsets={partition: 1}, tasks=[])
+    try:
+        assert await KafkaBatchCommitter()._call_committer(ready) is False  # noqa: SLF001
+        coordinator._do_commit_offsets.assert_not_awaited()  # noqa: SLF001
+    finally:
         await consumer.stop()

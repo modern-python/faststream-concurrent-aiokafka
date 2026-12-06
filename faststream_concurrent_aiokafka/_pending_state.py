@@ -141,7 +141,7 @@ class ReadyCommit:
     consumer: typing.Any
     offsets: dict[TopicPartition, int]
     tasks: list[KafkaCommitTask]
-    boundaries: dict[TopicPartition, RedeliveryBoundary] = dataclasses.field(default_factory=dict)
+    boundaries: dict[TopicPartition, RedeliveryBoundary | None] = dataclasses.field(default_factory=dict)
 
     def valid_offsets(self) -> dict[TopicPartition, int]:
         return {
@@ -192,7 +192,7 @@ class PendingCommits:
         fresh: list[ReadyCommit] = []
         for consumer_id, tasks in by_consumer.items():
             offsets = map_offsets_per_partition(consumer_id, tasks, self._watermarks)
-            boundaries = {
+            boundaries: dict[TopicPartition, RedeliveryBoundary | None] = {
                 task.topic_partition: task.redelivery
                 for task in tasks
                 if task.redelivery is not None
@@ -214,10 +214,7 @@ class PendingCommits:
             for partition, offset in rc.offsets.items():
                 if partition not in offsets or offset >= offsets[partition]:
                     offsets[partition] = offset
-                    if partition in rc.boundaries:
-                        boundaries[partition] = rc.boundaries[partition]
-                    else:
-                        boundaries.pop(partition, None)
+                    boundaries[partition] = rc.boundaries.get(partition)
             merged[id(rc.consumer)] = ReadyCommit(
                 consumer=rc.consumer, offsets=offsets, tasks=[*prior.tasks, *rc.tasks], boundaries=boundaries
             )

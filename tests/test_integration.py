@@ -591,6 +591,13 @@ async def _committed_offsets(bootstrap_servers: str, group_id: str) -> dict[int,
     return {tp.partition: meta.offset for tp, meta in offsets.items() if meta.offset >= 0}
 
 
+async def _wait_for_committed_offsets(bootstrap_servers: str, group: str, expected: dict[int, int]) -> None:
+    while True:
+        await asyncio.sleep(0.05)
+        if await _committed_offsets(bootstrap_servers, group) == expected:
+            return
+
+
 async def _join_group_and_wait_for_commit(bootstrap_servers: str, topic: str, group: str) -> dict[int, int]:
     """Join `group` with a second member, forcing a rebalance, and poll until an offset is committed."""
     broker: typing.Final = KafkaBroker(bootstrap_servers)
@@ -724,8 +731,7 @@ async def test_real_kafka_nack_replays_fenced_record(  # noqa: C901, PLR0915
             assert attempts == [0]
             await broker.publish(-1, topic=topic, partition=1)
             await other_partition_processed.wait()
-            while await _committed_offsets(kafka_bootstrap_servers, group) != {1: 1}:  # noqa: ASYNC110
-                await asyncio.sleep(0.05)
+            await _wait_for_committed_offsets(kafka_bootstrap_servers, group, {1: 1})
 
             if rebalance:
                 async with AIOKafkaConsumer(
@@ -738,8 +744,7 @@ async def test_real_kafka_nack_replays_fenced_record(  # noqa: C901, PLR0915
                     await source_revoked.wait()
                 await source_assigned.wait()
             release_recovery.set()
-            while await _committed_offsets(kafka_bootstrap_servers, group) != {0: 2, 1: 1}:  # noqa: ASYNC110
-                await asyncio.sleep(0.05)
+            await _wait_for_committed_offsets(kafka_bootstrap_servers, group, {0: 2, 1: 1})
             assert attempts == [0, 0, 1]
             async with AIOKafkaConsumer(bootstrap_servers=kafka_bootstrap_servers) as observer:
                 assert await observer.end_offsets([TopicPartition(dlq, 0)]) == {TopicPartition(dlq, 0): 1}
@@ -811,8 +816,10 @@ async def test_real_kafka_commit_retry_cannot_skip_replay(  # noqa: PLR0915
             async with AIOKafkaConsumer(topic, **options):
                 assert coordinator.generation > generation
                 peer_generation = coordinator.generation
-            while coordinator.generation <= peer_generation or partition not in consumer.assignment():  # noqa: ASYNC110
+            while True:
                 await asyncio.sleep(0.05)
+                if coordinator.generation > peer_generation and partition in consumer.assignment():
+                    break
 
             subscription = consumer._subscription.subscription  # noqa: SLF001
             assert subscription is not None

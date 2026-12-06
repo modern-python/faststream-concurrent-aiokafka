@@ -90,7 +90,7 @@ class _PartitionWork:
     redelivery: RedeliveryBoundary
     first_offset: int
     tasks: set[asyncio.Task[typing.Any]] = dataclasses.field(default_factory=set)
-    recovery: asyncio.Task[None] | None = None
+    recovering: bool = False
 
 
 class KafkaConcurrentHandler:
@@ -183,9 +183,7 @@ class KafkaConcurrentHandler:
                 committed = await consumer.committed(partition)
                 if not boundary.owned() or not self._is_running:
                     return
-                failed_offset = boundary.offset
-                if failed_offset is None:
-                    return
+                failed_offset = typing.cast("int", boundary.offset)
                 offset = work.first_offset if committed is None else min(committed, failed_offset)
                 consumer.seek(partition, offset)
                 consumer.resume(partition)
@@ -207,9 +205,9 @@ class KafkaConcurrentHandler:
         offset: int,
     ) -> typing.Any:  # noqa: ANN401
         result = await _absorb_control_signal(coroutine, work.redelivery, offset)
-        if work.redelivery.offset is not None and work.recovery is None and isinstance(consumer, AIOKafkaConsumer):
+        if work.redelivery.offset is not None and not work.recovering and isinstance(consumer, AIOKafkaConsumer):
+            work.recovering = True
             recovery = asyncio.create_task(self._recover(consumer, partition, work))
-            work.recovery = recovery
             self._recoveries.add(recovery)
             recovery.add_done_callback(self._recoveries.discard)
         return result
