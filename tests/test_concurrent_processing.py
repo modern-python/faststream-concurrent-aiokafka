@@ -5,10 +5,14 @@ import functools
 import inspect
 import logging
 import typing
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import pytest_asyncio
+from aiokafka import AIOKafkaConsumer
+from aiokafka.errors import KafkaTimeoutError
+from aiokafka.structs import TopicPartition
 from aiokafka.util import commit_structure_validate
 from faststream.exceptions import (
     AckMessage,
@@ -20,7 +24,7 @@ from faststream.exceptions import (
     StopConsume,
 )
 
-from faststream_concurrent_aiokafka.batch_committer import CommitterIsDeadError
+from faststream_concurrent_aiokafka.batch_committer import CommitterIsDeadError, KafkaBatchCommitter
 from faststream_concurrent_aiokafka.processing import KafkaConcurrentHandler
 from faststream_concurrent_aiokafka.rebalance import ConsumerRebalanceListener
 from tests.mocks import MockConsumerRecord, MockKafkaBatchCommitter, MockKafkaMessage
@@ -455,3 +459,147 @@ def test_concurrent_create_rebalance_listener(handler: KafkaConcurrentHandler) -
 def test_concurrent_reports_the_committer_stall(handler: KafkaConcurrentHandler) -> None:
     handler._committer.commit_stall_sec = 42.0  # ty: ignore[invalid-assignment]
     assert handler.commit_stall_sec == 42.0
+
+
+@pytest.mark.parametrize("retry_commit", [False, True])
+async def test_nack_keeps_later_offsets_uncommitted(retry_commit: bool) -> None:
+    committer = KafkaBatchCommitter(commit_batch_size=1)
+    handler = KafkaConcurrentHandler(committer)
+    message = MockKafkaMessage()
+    partition = TopicPartition(message.topic, message.partition)
+    other_group = MockKafkaMessage(group_id="independent-group")
+    later_finished = asyncio.Event()
+    commit_attempted = asyncio.Event()
+    if retry_commit:
+
+        def fail_first_commit(_offsets: dict[TopicPartition, int]) -> None:
+            if not commit_attempted.is_set():
+                commit_attempted.set()
+                raise KafkaTimeoutError
+
+        message.consumer.commit.side_effect = fail_first_commit
+
+    async def nack() -> None:
+        await later_finished.wait()
+        raise NackMessage
+
+    async def succeed() -> None:
+        later_finished.set()
+
+    await handler.start()
+    try:
+        for offset, work in [(99, asyncio.sleep(0)), (100, nack()), (101, succeed())]:
+            record = MockConsumerRecord(topic=partition.topic, partition=partition.partition, offset=offset)
+            await handler.handle_task(work, record, message)  # ty: ignore[invalid-argument-type]
+            if retry_commit and offset == 99:
+                async with asyncio.timeout(2):
+                    await commit_attempted.wait()
+        await committer.commit_all()
+        record = MockConsumerRecord(topic=partition.topic, partition=partition.partition, offset=102)
+        await handler.handle_task(succeed(), record, message)  # ty: ignore[invalid-argument-type]
+        await handler.handle_task(succeed(), record, other_group)  # ty: ignore[invalid-argument-type]
+        await committer.commit_all()
+    finally:
+        await handler.stop()
+
+    commits = [call.args[0][partition] for call in message.consumer.commit.await_args_list]
+    assert max(commits) == 100
+    other_group.consumer.commit.assert_awaited_once_with({partition: 103})
+
+
+async def test_cancelled_dispatch_closes_waiting_coroutine(handler_with_limit: KafkaConcurrentHandler) -> None:
+    handler = handler_with_limit
+    await handler._limiter.acquire()
+    await handler._limiter.acquire()
+    work = asyncio.sleep(0)
+    dispatch = asyncio.create_task(handler.handle_task(work, MockConsumerRecord(), MockKafkaMessage()))  # ty: ignore[invalid-argument-type]
+    await asyncio.sleep(0)
+    dispatch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch
+    assert inspect.getcoroutinestate(work) == inspect.CORO_CLOSED
+
+
+@pytest.mark.parametrize("outcome", ["retry", "shutdown"])
+async def test_nack_recovery_waits_for_a_committed_offset(
+    handler: KafkaConcurrentHandler, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    partition = TopicPartition("source", 0)
+    record = MockConsumerRecord(topic=partition.topic, partition=partition.partition, offset=10)
+    read_started = asyncio.Event()
+    resumed = asyncio.Event()
+
+    async def block_committed_read(_partition: TopicPartition) -> None:
+        read_started.set()
+        await asyncio.Event().wait()
+
+    consumer = AIOKafkaConsumer(group_id="recovery")
+    consumer.assign([partition])
+    monkeypatch.setattr(consumer, "pause", Mock())
+    seek = Mock()
+    monkeypatch.setattr(consumer, "seek", seek)
+    monkeypatch.setattr(consumer, "resume", Mock(side_effect=lambda _: resumed.set()))
+    committed = (
+        AsyncMock(side_effect=[KafkaTimeoutError(), 8])
+        if outcome == "retry"
+        else AsyncMock(side_effect=block_committed_read)
+    )
+    monkeypatch.setattr(consumer, "committed", committed)
+    handler._committer.wait_for_inflight_commit = AsyncMock()
+
+    async def nack() -> None:
+        raise NackMessage
+
+    try:
+        await handler.start()
+        await handler.handle_task(nack(), record, SimpleNamespace(consumer=consumer))  # ty: ignore[invalid-argument-type]
+        async with asyncio.timeout(3):
+            if outcome == "retry":
+                await resumed.wait()
+                assert committed.await_count == 2
+                seek.assert_called_once_with(partition, 8)
+            else:
+                await read_started.wait()
+                await handler.stop()
+                seek.assert_not_called()
+    finally:
+        await handler.stop()
+        await consumer.stop()
+
+
+async def test_revocation_cancels_user_task_and_fences_recovery(
+    handler: KafkaConcurrentHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    partition = TopicPartition("source", 0)
+    consumer = AIOKafkaConsumer(group_id="recovery")
+    consumer.assign([partition])
+    pause = Mock()
+    monkeypatch.setattr(consumer, "pause", pause)
+    message = SimpleNamespace(consumer=consumer)
+    record = MockConsumerRecord(topic=partition.topic, partition=partition.partition, offset=10)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def process() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def nack_after_revocation() -> None:
+        consumer._subscription.unsubscribe()
+        raise NackMessage
+
+    try:
+        await handler.start()
+        await handler.handle_task(process(), record, message)  # ty: ignore[invalid-argument-type]
+        await started.wait()
+        later = MockConsumerRecord(topic=partition.topic, partition=partition.partition, offset=11)
+        await handler.handle_task(nack_after_revocation(), later, message)  # ty: ignore[invalid-argument-type]
+        async with asyncio.timeout(1):
+            await cancelled.wait()
+        pause.assert_not_called()
+    finally:
+        await handler.stop()
+        await consumer.stop()

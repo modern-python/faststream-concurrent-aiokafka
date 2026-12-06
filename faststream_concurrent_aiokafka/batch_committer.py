@@ -4,8 +4,18 @@ import dataclasses
 import logging
 import typing
 
-from aiokafka.errors import CommitFailedError, IllegalStateError, KafkaError, KafkaTimeoutError
-from aiokafka.structs import TopicPartition
+from aiokafka import AIOKafkaConsumer
+from aiokafka.consumer.group_coordinator import GroupCoordinator
+from aiokafka.errors import (
+    CommitFailedError,
+    IllegalGenerationError,
+    IllegalStateError,
+    KafkaError,
+    KafkaTimeoutError,
+    RebalanceInProgressError,
+    UnknownMemberIdError,
+)
+from aiokafka.structs import OffsetAndMetadata, TopicPartition
 
 from faststream_concurrent_aiokafka import _commit_scheduler, _pending_state, consts
 from faststream_concurrent_aiokafka._pending_state import KafkaCommitTask
@@ -98,8 +108,7 @@ class KafkaBatchCommitter:
     def _commit_timeout_error(self) -> KafkaTimeoutError:
         return KafkaTimeoutError(f"Kafka commit did not complete within {self._commit_timeout}s")
 
-    async def _commit_in_order(self, consumer: typing.Any, offsets: dict[TopicPartition, int]) -> None:  # noqa: ANN401
-        """Commit ``offsets``, raising KafkaTimeoutError while this or an earlier commit is still running."""
+    async def _await_outstanding_commit(self, consumer: typing.Any) -> None:  # noqa: ANN401
         outstanding: typing.Final = self._outstanding_commits.get(consumer)
         if outstanding is not None:
             if not await self._finished_in_time(outstanding):
@@ -108,36 +117,80 @@ class KafkaBatchCommitter:
             # Its outcome is moot (the new offsets are the same or later); retrieve it so asyncio does not log it.
             if not outstanding.cancelled():
                 outstanding.exception()
-        commit: typing.Final = asyncio.ensure_future(consumer.commit(offsets))
-        if not await self._finished_in_time(commit):
-            self._outstanding_commits[consumer] = commit
-            raise self._commit_timeout_error()
-        commit.result()
 
-    async def _call_committer(self, rc: _pending_state.ReadyCommit) -> bool | KafkaError:
-        if not rc.offsets:
+    async def wait_for_inflight_commit(self, consumer: object, unassigned: asyncio.Future[None]) -> None:
+        commit = self._outstanding_commits.get(consumer)
+        if commit is not None:
+            await asyncio.wait({commit, unassigned}, return_when=asyncio.FIRST_COMPLETED)
+
+    async def _commit_group_offsets(
+        self, rc: _pending_state.ReadyCommit, consumer: AIOKafkaConsumer, coordinator: GroupCoordinator
+    ) -> bool:
+        subscription = consumer._subscription.subscription  # noqa: SLF001
+        assignment = subscription.assignment if subscription is not None else None
+        if assignment is None:
+            return False
+        membership = (coordinator.generation, coordinator.member_id)
+        await coordinator.ensure_coordinator_known()
+        async with coordinator._commit_lock:  # noqa: SLF001
+            if not assignment.active or membership != (coordinator.generation, coordinator.member_id):
+                return False
+            offsets = rc.valid_offsets()
+            assigned_offsets = {
+                tp: OffsetAndMetadata(offset, "") for tp, offset in offsets.items() if tp in assignment.tps
+            }
+            if assigned_offsets:
+                # AIOKafkaConsumer.commit retries internally with the coordinator's current generation.
+                await coordinator._do_commit_offsets(assignment, assigned_offsets)  # noqa: SLF001
+            return len(assigned_offsets) == len(offsets)
+
+    async def _commit_valid_offsets(self, rc: _pending_state.ReadyCommit) -> bool:
+        consumer = rc.consumer
+        if isinstance(consumer, AIOKafkaConsumer):
+            coordinator = consumer._coordinator  # noqa: SLF001
+            if isinstance(coordinator, GroupCoordinator):
+                return await self._commit_group_offsets(rc, consumer, coordinator)
+
+        offsets = rc.valid_offsets()
+        if not offsets:
             return True
-        assigned: typing.Final = rc.consumer.assignment()
-        offsets: typing.Final = {tp: offset for tp, offset in rc.offsets.items() if tp in assigned}
-        revoked: typing.Final = [tp for tp in rc.offsets if tp not in assigned]
+        assigned = rc.consumer.assignment()
+        assigned_offsets = {tp: offset for tp, offset in offsets.items() if tp in assigned}
+        revoked = [tp for tp in offsets if tp not in assigned]
         if revoked:
             logger.warning(
                 "Skipping commit for partitions no longer assigned to this consumer, "
                 "their messages will be redelivered to the new owner: %s",
                 revoked,
             )
-        if not offsets:
+        if not assigned_offsets:
             return False
+        await rc.consumer.commit(assigned_offsets)
+        return not revoked
+
+    async def _call_committer(self, rc: _pending_state.ReadyCommit) -> bool | KafkaError:
+        if not rc.valid_offsets():
+            return True
         try:
-            await self._commit_in_order(rc.consumer, offsets)
-        except (CommitFailedError, IllegalStateError) as exc:
+            await self._await_outstanding_commit(rc.consumer)
+            commit = asyncio.create_task(self._commit_valid_offsets(rc))
+            self._outstanding_commits[rc.consumer] = commit
+            if not await self._finished_in_time(commit):
+                raise self._commit_timeout_error()
+            del self._outstanding_commits[rc.consumer]
+            return commit.result()
+        except (
+            CommitFailedError,
+            IllegalGenerationError,
+            IllegalStateError,
+            RebalanceInProgressError,
+            UnknownMemberIdError,
+        ) as exc:
             # Partition no longer assigned (rebalance/revocation) — discard batch, not retryable
             logger.warning("Cannot commit due to partition loss or rebalancing, ignoring batch: %r", exc)
             return False
         except KafkaError as exc:
             return exc
-        else:
-            return not revoked
 
     async def _commit_ready(self, ready_commits: list[_pending_state.ReadyCommit]) -> bool:
         # One commit per consumer, concurrently — each AIOKafkaConsumer commits its

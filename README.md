@@ -211,23 +211,25 @@ A `KafkaError` that aiokafka marks non-retriable reaches the committer only when
 A middleware you register after `KafkaConcurrentProcessingMiddleware` runs
 *inside* the coroutine this library dispatches as a background task, so a
 FastStream control signal it raises never reaches FastStream. Every such signal
-is absorbed and the message's offset is committed; what differs is whether the
-library could act on it.
+is absorbed. The signal determines what the library does with the offset.
 
 | raised by an inner middleware | effect | logged |
 |---|---|---|
 | `AckMessage` | offset commits; this *is* the ack | DEBUG |
 | `RejectMessage` | offset commits (for Kafka, `reject()` is `ack()`) | DEBUG |
 | `SkipMessage` | offset commits, processing moves on | DEBUG |
-| `NackMessage` | **not honoured**: offset commits instead of being redelivered | ERROR |
+| `NackMessage` | fences offset advancement and requests partition replay | ERROR |
 | `StopConsume` | **not honoured**: the subscriber keeps consuming | ERROR |
 | `StopApplication` | **not honoured**: the application keeps running | ERROR |
 
-The three marked *not honoured* do not work from a concurrently dispatched
-handler. They log an ERROR naming the signal. If you
-depend on any of them, raise it from a middleware registered before
-`KafkaConcurrentProcessingMiddleware` (which runs outside the dispatched task),
-or from outside the message-processing path entirely.
+A nack pauses the affected partition while the library cancels and waits for its
+in-flight work. Records already fetched for that assignment are checked again
+before dispatch. Recovery resumes from the committed offset or the first
+observed offset when no commit exists. If ownership changes during recovery,
+the next assignment replays from Kafka's committed offset. Work processed
+after the last successful commit can run again.
+
+`StopConsume` and `StopApplication` log an ERROR and execution continues.
 
 Rationale and the rejected alternatives:
 [ADR-0002](https://github.com/modern-python/faststream-concurrent-aiokafka/blob/main/docs/adr/0002-control-signals-not-honoured.md).
@@ -244,9 +246,7 @@ redelivered. `reject()` is an ack for Kafka and carries the same hazard under an
 opposite-sounding name. `nack()` issues `consumer.seek(...)`, rewinding the
 partition underneath tasks already processing it.
 
-There is no supported way to request redelivery under concurrent processing: the
-offset commits even when your handler raises. See
-[ADR-0002](https://github.com/modern-python/faststream-concurrent-aiokafka/blob/main/docs/adr/0002-control-signals-not-honoured.md).
+Raise `NackMessage` inside the dispatched task to request partition replay.
 
 Subscribers that pass through (a `FakeConsumer` under `TestKafkaBroker`, or any
 non-`MANUAL` ack policy) are unaffected, because this library is not managing

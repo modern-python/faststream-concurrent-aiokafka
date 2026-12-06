@@ -1,7 +1,7 @@
 # A non-retriable commit error is retried like any other failed commit
 
-aiokafka's `commit_offsets` loops on every retriable error itself, so apart from the
-`KafkaTimeoutError` from ADR-0005, every `KafkaError` that reaches the committer is one aiokafka marks
+When this decision was recorded, aiokafka's `commit_offsets` looped on every retriable error itself, so apart from the
+`KafkaTimeoutError` from ADR-0005, every `KafkaError` that reached the committer was one aiokafka marked
 non-retriable. In aiokafka 0.14 that means `GroupAuthorizationFailedError` or
 `TopicAuthorizationFailedError`. `OffsetMetadataTooLargeError` and `InvalidCommitOffsetSizeError`
 concern commit metadata, which this package never sends. ADR-0004's hold-and-backoff retries these
@@ -17,3 +17,10 @@ streak is logged at ERROR with its own message saying it needs fixing, even when
 with a timeout, so one ERROR event names the cause. An error counts as retriable when aiokafka marks
 it so or when it is the committer's own `KafkaTimeoutError`, which keeps a retriable error that a
 future aiokafka lets through logging as a transient one.
+
+For group consumers, the batch committer now sends one aiokafka commit attempt at a time.
+An internal aiokafka retry can otherwise resubmit offsets from the old assignment using the
+new generation after rejoin. The batch committer owns retries and checks assignment and group
+membership before each send. A request already in flight carries the generation that was
+current when it was built. The outstanding request remains serialized as described in
+[ADR-0005](0005-a-timed-out-commit-is-waited-for.md).

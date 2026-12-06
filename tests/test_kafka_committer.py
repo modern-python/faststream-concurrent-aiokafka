@@ -2007,3 +2007,22 @@ async def test_commit_stall_sec_counts_from_the_first_failure_until_a_commit_suc
 
 def test_committer_uses_the_default_commit_timeout() -> None:
     assert KafkaBatchCommitter()._commit_timeout == consts.DEFAULT_COMMIT_TIMEOUT_SEC
+
+
+async def test_commit_rechecks_boundary_after_scheduling(mock_consumer: MockAIOKafkaConsumer) -> None:
+    partition = TopicPartition("source", 0)
+    boundary = _pending_state.RedeliveryBoundary()
+    ready = _pending_state.ReadyCommit(
+        consumer=mock_consumer, offsets={partition: 1}, tasks=[], boundaries={partition: boundary}
+    )
+    committer = KafkaBatchCommitter()
+    outstanding = asyncio.get_running_loop().create_future()
+    committer._outstanding_commits[mock_consumer] = outstanding
+
+    attempt = asyncio.create_task(committer._call_committer(ready))
+    await asyncio.sleep(0)
+    boundary.retired = True
+    outstanding.set_result(None)
+
+    assert await attempt is True
+    mock_consumer.commit.assert_not_awaited()
