@@ -829,6 +829,6 @@ async def test_middleware_guard_shadows_the_instance_not_the_class(setup_broker:
     other: typing.Final = KafkaAckableMessage(raw_message=None, body=b"", consumer=MockAIOKafkaConsumer())
 
     with pytest.raises(RuntimeError, match="ack"):
-        guarded.ack()  # ty: ignore[unused-awaitable]
+        guarded.ack()  # ty: ignore[unused-coroutine]
     assert "ack" not in vars(other)
     assert other.ack.__func__ is KafkaAckableMessage.ack
