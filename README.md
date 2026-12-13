@@ -33,6 +33,10 @@ By default FastStream processes Kafka messages sequentially, one message at a ti
 - Handler exceptions are logged but do not crash the consumer
 - Health check helpers: one for liveness, one that reports when offset commits have stalled
 
+<p align="center">
+  <img src="docs/assets/faststream-concurrent-aiokafka-sticker.png" alt="faststream-concurrent-aiokafka sticker" width="240">
+</p>
+
 ## Installation
 
 ```bash
