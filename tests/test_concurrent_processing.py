@@ -524,6 +524,8 @@ async def test_cancelled_dispatch_closes_waiting_coroutine(handler_with_limit: K
 async def test_nack_recovery_waits_for_a_committed_offset(
     handler: KafkaConcurrentHandler, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
+    recorder = Mock()
+    handler._metrics = recorder
     partition = TopicPartition("source", 0)
     record = MockConsumerRecord(topic=partition.topic, partition=partition.partition, offset=10)
     read_started = asyncio.Event()
@@ -558,6 +560,9 @@ async def test_nack_recovery_waits_for_a_committed_offset(
                 await resumed.wait()
                 assert committed.await_count == 2
                 seek.assert_called_once_with(partition, 8)
+                tags = {"consumer_group": "recovery", "topic": "source", "partition": 0}
+                recorder.assert_any_call("partition_recovery_error", {**tags, "exception_type": "KafkaTimeoutError"})
+                recorder.assert_any_call("partition_replayed", tags)
             else:
                 await read_started.wait()
                 await handler.stop()

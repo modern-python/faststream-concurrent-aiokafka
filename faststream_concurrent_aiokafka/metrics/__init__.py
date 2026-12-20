@@ -9,6 +9,11 @@ MetricsRecorder = Callable[[str, Mapping[str, typing.Any]], None]
 _logger = logging.getLogger(__name__)
 
 
+def _consumer_group(consumer: object) -> str:
+    group = getattr(consumer, "_group_id", None)
+    return group if isinstance(group, str) else ""
+
+
 def _noop_recorder(_event: str, _tags: Mapping[str, typing.Any]) -> None:
     pass
 

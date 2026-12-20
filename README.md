@@ -180,6 +180,10 @@ keeps its consumer process spans open through background processing. Initialize 
 FastStream application lifespan before the broker starts, as shown in the quick start.
 Applications without telemetry can use the base package.
 
+Register FastStream's `KafkaPrometheusMiddleware` after
+`KafkaConcurrentProcessingMiddleware` as well, so its processing duration
+and in-process metrics cover the background user task.
+
 ### Concurrent processing metrics
 
 Install `faststream-concurrent-aiokafka[prometheus]` or
@@ -204,15 +208,21 @@ with the application's meter provider.
 | `in_flight` | User tasks currently tracked by the handler |
 | `uncommitted` | Admitted tasks awaiting a commit or discard |
 | `commits_total` | Consumer batch outcomes, labelled `resolved`, `retry` or `discarded` by status |
+| `commit_errors_total` | Commit exceptions, labelled by exception type |
 | `commit_round_seconds` | Duration of a round of concurrent consumer commits |
 | `rebalance_flush_seconds` | Flush duration, labelled `drained` or `incomplete` by status |
 | `partition_replays_total` | Successful recovery seeks, labelled by topic and partition |
+| `partition_recovery_errors_total` | Failed recovery attempts, labelled by topic, partition and exception type |
 
 The corresponding OpenTelemetry instruments use the `messaging.kafka.concurrent`
 prefix. A consumer batch can resolve without sending an offset commit if its
 offsets have been fenced. An incomplete flush may time out or be cancelled.
-The backlog and in-flight metrics are process-wide when a recorder is shared.
-They measure local work, independent of Kafka consumer group lag.
+Task, commit outcome, commit error and partition recovery metrics are labelled
+by consumer group (`consumer_group` in Prometheus and
+`messaging.consumer.group.name` in OpenTelemetry). An unknown group uses an
+empty label. Commit round and rebalance flush durations cover the shared
+committer across groups. Backlog and in-flight metrics measure local work.
+For Kafka consumer group lag, use broker-side monitoring.
 
 Custom recorders implement `faststream_concurrent_aiokafka.metrics.MetricsRecorder`,
 a synchronous callable receiving an event name and a mapping of tags. Recorders
