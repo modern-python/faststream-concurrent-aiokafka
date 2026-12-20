@@ -25,6 +25,7 @@ from faststream.kafka.message import KafkaAckableMessage
 from faststream_concurrent_aiokafka import batch_committer, consts
 from faststream_concurrent_aiokafka._pending_state import RedeliveryBoundary
 from faststream_concurrent_aiokafka.batch_committer import KafkaBatchCommitter
+from faststream_concurrent_aiokafka.metrics import MetricsRecorder, _noop_recorder, _safe_emit
 from faststream_concurrent_aiokafka.rebalance import ConsumerRebalanceListener
 
 
@@ -98,11 +99,13 @@ class KafkaConcurrentHandler:
         self,
         committer: KafkaBatchCommitter,
         concurrency_limit: int = consts.DEFAULT_CONCURRENCY_LIMIT,
+        metrics_recorder: MetricsRecorder = _noop_recorder,
     ) -> None:
         if concurrency_limit < 1:
             msg = f"concurrency_limit must be >= 1, got {concurrency_limit}"
             raise ValueError(msg)
 
+        self._metrics = metrics_recorder
         self._limiter = asyncio.Semaphore(concurrency_limit)
         # Tracked only so stop() can cancel them. The committer is the source of truth for
         # offset progress; this set just lets us reach in-flight tasks at shutdown.
@@ -115,6 +118,7 @@ class KafkaConcurrentHandler:
     def _finish_task(self, coroutine: typing.Awaitable[typing.Any], task: asyncio.Task[typing.Any]) -> None:
         self._limiter.release()
         self._tracked_tasks.discard(task)
+        _safe_emit(self._metrics, "in_flight", {"delta": -1})
         if task.cancelled():
             # stop() can cancel the _absorb_control_signal shield before its first step, so the
             # shield never awaited `coroutine`. Close it here: an un-awaited coroutine emits a
@@ -194,6 +198,9 @@ class KafkaConcurrentHandler:
                 logger.warning("Kafka middleware. Cannot recover %s yet", partition, exc_info=True)
                 await asyncio.sleep(1)
             else:
+                _safe_emit(
+                    self._metrics, "partition_replayed", {"topic": partition.topic, "partition": partition.partition}
+                )
                 return
 
     async def _run_partition_task(
@@ -238,6 +245,7 @@ class KafkaConcurrentHandler:
             self._run_partition_task(coroutine, consumer, partition, work, record.offset)
         )
         self._tracked_tasks.add(task)
+        _safe_emit(self._metrics, "in_flight", {"delta": 1})
         work.tasks.add(task)
         task.add_done_callback(work.tasks.discard)
         task.add_done_callback(functools.partial(self._finish_task, coroutine))
