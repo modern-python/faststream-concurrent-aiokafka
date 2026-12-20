@@ -3,7 +3,7 @@ import asyncio
 import contextlib
 import logging
 import typing
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 import pytest_asyncio
@@ -251,6 +251,8 @@ async def test_committer_ignores_commit_failed_error(
     committer: KafkaBatchCommitter, mock_consumer: MockAIOKafkaConsumer, sample_task: KafkaCommitTask
 ) -> None:
     """CommitFailedError (rebalance in progress) is discarded, not held for retry."""
+    recorder = Mock()
+    committer._metrics = recorder
     mock_consumer.commit.side_effect = CommitFailedError()
     partitions_to_offsets: typing.Final = {sample_task.topic_partition: 101}
     rc = _pending_state.ReadyCommit(consumer=mock_consumer, offsets=partitions_to_offsets, tasks=[sample_task])
@@ -258,6 +260,9 @@ async def test_committer_ignores_commit_failed_error(
 
     assert result is False
     assert committer._messages_queue.empty()
+    recorder.assert_called_once_with(
+        "commit_error", {"consumer_group": "test-group", "exception_type": "CommitFailedError"}
+    )
 
 
 async def test_committer_commits_only_assigned_partitions(committer: KafkaBatchCommitter) -> None:

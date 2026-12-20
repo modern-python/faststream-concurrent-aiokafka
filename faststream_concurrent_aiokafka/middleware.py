@@ -13,6 +13,7 @@ from faststream.middlewares import AckPolicy
 
 from faststream_concurrent_aiokafka import consts, rebalance
 from faststream_concurrent_aiokafka.batch_committer import CommitterIsDeadError, KafkaBatchCommitter
+from faststream_concurrent_aiokafka.metrics import MetricsRecorder, _noop_recorder
 from faststream_concurrent_aiokafka.processing import KafkaConcurrentHandler
 from faststream_concurrent_aiokafka.telemetry import adapt_kafka_telemetry
 
@@ -263,6 +264,7 @@ async def initialize_concurrent_processing(  # noqa: PLR0913, PLR0917
     max_uncommitted_tasks: int | None = consts.DEFAULT_MAX_UNCOMMITTED_TASKS,
     rebalance_flush_timeout_sec: float = consts.DEFAULT_REBALANCE_FLUSH_TIMEOUT_SEC,
     commit_timeout_sec: float | None = consts.DEFAULT_COMMIT_TIMEOUT_SEC,
+    metrics_recorder: MetricsRecorder = _noop_recorder,
 ) -> KafkaConcurrentHandler:
     existing: KafkaConcurrentHandler | None = context.get(consts.PROCESSING_CONTEXT_KEY)
     if existing and existing.is_running:
@@ -276,8 +278,10 @@ async def initialize_concurrent_processing(  # noqa: PLR0913, PLR0917
             shutdown_timeout_sec=shutdown_timeout_sec,
             max_uncommitted_tasks=max_uncommitted_tasks,
             commit_timeout_sec=commit_timeout_sec,
+            metrics_recorder=metrics_recorder,
         ),
         concurrency_limit=concurrency_limit,
+        metrics_recorder=metrics_recorder,
     )
     for broker in getattr(context.get("app"), "brokers", ()):
         if isinstance(broker, KafkaBroker) and KafkaConcurrentProcessingMiddleware in broker.middlewares:

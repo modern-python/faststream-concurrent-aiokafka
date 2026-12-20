@@ -180,6 +180,55 @@ keeps its consumer process spans open through background processing. Initialize 
 FastStream application lifespan before the broker starts, as shown in the quick start.
 Applications without telemetry can use the base package.
 
+Register FastStream's `KafkaPrometheusMiddleware` after
+`KafkaConcurrentProcessingMiddleware` as well, so its processing duration
+and in-process metrics cover the background user task.
+
+### Concurrent processing metrics
+
+Install `faststream-concurrent-aiokafka[prometheus]` or
+`faststream-concurrent-aiokafka[opentelemetry]` to record concurrency and offset
+commit metrics alongside FastStream's Kafka telemetry. Pass a recorder when
+initializing concurrent processing in the application lifespan.
+
+```python
+from prometheus_client import REGISTRY
+from faststream_concurrent_aiokafka.metrics.prometheus import PrometheusRecorder
+
+recorder = PrometheusRecorder(registry=REGISTRY, app_name="worker")
+await initialize_concurrent_processing(context, metrics_recorder=recorder)
+```
+
+For OpenTelemetry, use
+`faststream_concurrent_aiokafka.metrics.opentelemetry.OpenTelemetryRecorder()`
+with the application's meter provider.
+
+| Metric suffix (Prometheus prefix `faststream_kafka_concurrent_`) | Meaning |
+| --- | --- |
+| `in_flight` | User tasks currently tracked by the handler |
+| `uncommitted` | Admitted tasks awaiting a commit or discard |
+| `commits_total` | Consumer batch outcomes, labelled `resolved`, `retry` or `discarded` by status |
+| `commit_errors_total` | Commit exceptions, labelled by exception type |
+| `commit_round_seconds` | Duration of a round of concurrent consumer commits |
+| `rebalance_flush_seconds` | Flush duration, labelled `drained` or `incomplete` by status |
+| `partition_replays_total` | Successful recovery seeks, labelled by topic and partition |
+| `partition_recovery_errors_total` | Failed recovery attempts, labelled by topic, partition and exception type |
+
+The corresponding OpenTelemetry instruments use the `messaging.kafka.concurrent`
+prefix. A consumer batch can resolve without sending an offset commit if its
+offsets have been fenced. An incomplete flush may time out or be cancelled.
+Task, commit outcome, commit error and partition recovery metrics are labelled
+by consumer group (`consumer_group` in Prometheus and
+`messaging.consumer.group.name` in OpenTelemetry). An unknown group uses an
+empty label. Commit round and rebalance flush durations cover the shared
+committer across groups. Backlog and in-flight metrics measure local work.
+For Kafka consumer group lag, use broker-side monitoring.
+
+Custom recorders implement `faststream_concurrent_aiokafka.metrics.MetricsRecorder`,
+a synchronous callable receiving an event name and a mapping of tags. Recorders
+must be non-blocking. Exceptions raised by a recorder are logged at DEBUG and
+do not interrupt message processing.
+
 ### Message dispatch
 
 On each incoming message, `consume_scope` calls `handle_task()`, which acquires a semaphore slot then fires the handler coroutine as a background `asyncio.Task`.

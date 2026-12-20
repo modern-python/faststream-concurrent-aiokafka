@@ -3,6 +3,7 @@ import contextlib
 import dataclasses
 import logging
 import typing
+from collections import Counter
 
 from aiokafka import AIOKafkaConsumer
 from aiokafka.consumer.group_coordinator import GroupCoordinator
@@ -19,6 +20,7 @@ from aiokafka.structs import OffsetAndMetadata, TopicPartition
 
 from faststream_concurrent_aiokafka import _commit_scheduler, _pending_state, consts
 from faststream_concurrent_aiokafka._pending_state import KafkaCommitTask
+from faststream_concurrent_aiokafka.metrics import MetricsRecorder, _consumer_group, _noop_recorder, _safe_emit
 
 
 logger = logging.getLogger(__name__)
@@ -42,14 +44,18 @@ class _LoopTasks:
 
 
 class KafkaBatchCommitter:
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         commit_batch_timeout_sec: float = consts.DEFAULT_COMMIT_BATCH_TIMEOUT_SEC,
         commit_batch_size: int = consts.DEFAULT_COMMIT_BATCH_SIZE,
         shutdown_timeout_sec: float = consts.DEFAULT_SHUTDOWN_TIMEOUT_SEC,
         max_uncommitted_tasks: int | None = consts.DEFAULT_MAX_UNCOMMITTED_TASKS,
         commit_timeout_sec: float | None = consts.DEFAULT_COMMIT_TIMEOUT_SEC,
+        *,
+        metrics_recorder: MetricsRecorder = _noop_recorder,
     ) -> None:
+        self._metrics = metrics_recorder
+        self._uncommitted_by_group: Counter[str] = Counter()
         self._messages_queue: asyncio.Queue[KafkaCommitTask] = asyncio.Queue()
         self._commit_task: asyncio.Task[typing.Any] | None = None
         self._flush_batch_event = asyncio.Event()
@@ -187,24 +193,40 @@ class KafkaBatchCommitter:
             UnknownMemberIdError,
         ) as exc:
             # Partition no longer assigned (rebalance/revocation) — discard batch, not retryable
+            _safe_emit(
+                self._metrics,
+                "commit_error",
+                {"consumer_group": _consumer_group(rc.consumer), "exception_type": type(exc).__name__},
+            )
             logger.warning("Cannot commit due to partition loss or rebalancing, ignoring batch: %r", exc)
             return False
         except KafkaError as exc:
+            _safe_emit(
+                self._metrics,
+                "commit_error",
+                {"consumer_group": _consumer_group(rc.consumer), "exception_type": type(exc).__name__},
+            )
             return exc
 
     async def _commit_ready(self, ready_commits: list[_pending_state.ReadyCommit]) -> bool:
         # One commit per consumer, concurrently — each AIOKafkaConsumer commits its
         # own partitions. A commit that hit a transient error stays pending, so its
         # tasks are neither task_done() nor uncounted. Returns whether any did.
+        started = asyncio.get_running_loop().time()
         results: typing.Final = await asyncio.gather(*(self._call_committer(rc) for rc in ready_commits))
         transient_errors: typing.Final[list[KafkaError]] = []
         finished_count = 0
+        _safe_emit(self._metrics, "commit_round", {"duration_seconds": asyncio.get_running_loop().time() - started})
         for rc, result in zip(ready_commits, results, strict=True):
+            status = "retry" if isinstance(result, KafkaError) else ("resolved" if result else "discarded")
+            group = _consumer_group(rc.consumer)
+            _safe_emit(self._metrics, "commit", {"consumer_group": group, "status": status})
             if isinstance(result, KafkaError):
                 transient_errors.append(result)
                 self._pending.hold(rc)
                 continue
             finished_count += len(rc.tasks)
+            self._record_uncommitted(group, -len(rc.tasks))
             for _ in rc.tasks:
                 self._messages_queue.task_done()
         self._uncommitted_count -= finished_count
@@ -242,6 +264,9 @@ class KafkaBatchCommitter:
                 await self._streaming_iteration(tasks)
         finally:
             tasks.cancel_outstanding()
+            for group, count in self._uncommitted_by_group.items():
+                _safe_emit(self._metrics, "uncommitted", {"consumer_group": group, "delta": -count})
+            self._uncommitted_by_group.clear()
             for commit in self._outstanding_commits.values():
                 commit.cancel()
             self._uncommitted_drained.set()
@@ -336,6 +361,7 @@ class KafkaBatchCommitter:
         reassignment — at-least-once). Safe to call during rebalance
         (on_partitions_revoked); the committer keeps running after this returns.
         """
+        started = asyncio.get_running_loop().time()
         self._flush_waiters += 1
         self._flush_released = False
         self._flush_batch_event.set()
@@ -350,6 +376,14 @@ class KafkaBatchCommitter:
                 flush_timeout_sec,
             )
         finally:
+            _safe_emit(
+                self._metrics,
+                "rebalance_flush",
+                {
+                    "status": "drained" if drained else "incomplete",
+                    "duration_seconds": asyncio.get_running_loop().time() - started,
+                },
+            )
             self._flush_waiters -= 1
             if not drained and self._flush_waiters == 0:
                 self._flush_released = True
@@ -362,6 +396,12 @@ class KafkaBatchCommitter:
         """
         self._pending.clear_watermarks(partitions)
 
+    def _record_uncommitted(self, group: str, delta: int) -> None:
+        self._uncommitted_by_group[group] += delta
+        if self._uncommitted_by_group[group] == 0:
+            del self._uncommitted_by_group[group]
+        _safe_emit(self._metrics, "uncommitted", {"consumer_group": group, "delta": delta})
+
     async def send_task(self, new_task: KafkaCommitTask) -> None:
         self._check_is_commit_task_running()
         while self._max_uncommitted_tasks is not None and self._uncommitted_count >= self._max_uncommitted_tasks:
@@ -372,6 +412,7 @@ class KafkaBatchCommitter:
             self._flush_batch_event.set()
             await self._uncommitted_drained.wait()
         self._uncommitted_count += 1
+        self._record_uncommitted(_consumer_group(new_task.consumer), 1)
         await self._messages_queue.put(new_task)
 
     def _on_committer_done(self, task: asyncio.Task[typing.Any]) -> None:

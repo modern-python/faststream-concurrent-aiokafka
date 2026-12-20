@@ -25,6 +25,7 @@ from faststream.kafka.message import KafkaAckableMessage
 from faststream_concurrent_aiokafka import batch_committer, consts
 from faststream_concurrent_aiokafka._pending_state import RedeliveryBoundary
 from faststream_concurrent_aiokafka.batch_committer import KafkaBatchCommitter
+from faststream_concurrent_aiokafka.metrics import MetricsRecorder, _consumer_group, _noop_recorder, _safe_emit
 from faststream_concurrent_aiokafka.rebalance import ConsumerRebalanceListener
 
 
@@ -98,11 +99,13 @@ class KafkaConcurrentHandler:
         self,
         committer: KafkaBatchCommitter,
         concurrency_limit: int = consts.DEFAULT_CONCURRENCY_LIMIT,
+        metrics_recorder: MetricsRecorder = _noop_recorder,
     ) -> None:
         if concurrency_limit < 1:
             msg = f"concurrency_limit must be >= 1, got {concurrency_limit}"
             raise ValueError(msg)
 
+        self._metrics = metrics_recorder
         self._limiter = asyncio.Semaphore(concurrency_limit)
         # Tracked only so stop() can cancel them. The committer is the source of truth for
         # offset progress; this set just lets us reach in-flight tasks at shutdown.
@@ -112,9 +115,12 @@ class KafkaConcurrentHandler:
         self._is_running: bool = False
         self._committer: KafkaBatchCommitter = committer
 
-    def _finish_task(self, coroutine: typing.Awaitable[typing.Any], task: asyncio.Task[typing.Any]) -> None:
+    def _finish_task(
+        self, coroutine: typing.Awaitable[typing.Any], task: asyncio.Task[typing.Any], *, consumer_group: str = ""
+    ) -> None:
         self._limiter.release()
         self._tracked_tasks.discard(task)
+        _safe_emit(self._metrics, "in_flight", {"consumer_group": consumer_group, "delta": -1})
         if task.cancelled():
             # stop() can cancel the _absorb_control_signal shield before its first step, so the
             # shield never awaited `coroutine`. Close it here: an un-awaited coroutine emits a
@@ -172,6 +178,7 @@ class KafkaConcurrentHandler:
         assignment = work.assignment
         if assignment is None or not boundary.valid():
             return
+        tags = {"consumer_group": _consumer_group(consumer), "topic": partition.topic, "partition": partition.partition}
         consumer.pause(partition)
         boundary.retired = True
         for task in work.tasks:
@@ -190,10 +197,12 @@ class KafkaConcurrentHandler:
                 self._partitions[consumer, partition] = _PartitionWork(
                     assignment, RedeliveryBoundary(is_current=boundary.is_current), offset
                 )
-            except KafkaError:
+            except KafkaError as exc:
+                _safe_emit(self._metrics, "partition_recovery_error", {**tags, "exception_type": type(exc).__name__})
                 logger.warning("Kafka middleware. Cannot recover %s yet", partition, exc_info=True)
                 await asyncio.sleep(1)
             else:
+                _safe_emit(self._metrics, "partition_replayed", tags)
                 return
 
     async def _run_partition_task(
@@ -238,9 +247,11 @@ class KafkaConcurrentHandler:
             self._run_partition_task(coroutine, consumer, partition, work, record.offset)
         )
         self._tracked_tasks.add(task)
+        consumer_group = _consumer_group(consumer)
+        _safe_emit(self._metrics, "in_flight", {"consumer_group": consumer_group, "delta": 1})
         work.tasks.add(task)
         task.add_done_callback(work.tasks.discard)
-        task.add_done_callback(functools.partial(self._finish_task, coroutine))
+        task.add_done_callback(functools.partial(self._finish_task, coroutine, consumer_group=consumer_group))
         try:
             await self._committer.send_task(
                 batch_committer.KafkaCommitTask(
