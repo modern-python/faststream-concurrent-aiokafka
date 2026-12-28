@@ -384,8 +384,7 @@ async def test_shutdown_during_full_outage_redelivers_on_restart(logs: _LogColle
     broker_stop_error: str | None = None
     try:
         await asyncio.wait_for(broker.stop(), 60)
-    # aiokafka 0.14.0 Fetcher.close() can raise CancelledError when no broker is reachable; see #116.
-    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         broker_stop_error = repr(exc)
     broker_stop_sec: typing.Final = round(time.monotonic() - t_broker, 1)
     processed_at_shutdown: typing.Final = len(run.processed)
@@ -415,5 +414,6 @@ async def test_shutdown_during_full_outage_redelivers_on_restart(logs: _LogColle
             "final_lag": lag,
         },
     )
+    assert broker_stop_error is None, report
     assert report["missing"] == 0, report
     assert lag == 0, report
